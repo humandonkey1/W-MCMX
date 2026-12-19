@@ -1,0 +1,5 @@
+build/
+node_modules/
+*.log
+.DS_Store
+# Generated WASM files are kept in dist for the ready-to-run Arena demo.

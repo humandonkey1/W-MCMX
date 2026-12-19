@@ -1,0 +1,50 @@
+{
+  "name": "mcmx-wasm",
+  "version": "0.85.0",
+  "description": "Portable WebAssembly port of the MCMX 0.85 mixed-context compressor",
+  "license": "GPL-3.0-or-later",
+  "main": "js/mcmx-client.js",
+  "bin": {
+    "mcmx-wasm": "node/cli.js"
+  },
+  "files": [
+    "core/",
+    "dist/",
+    "js/",
+    "node/",
+    "scripts/",
+    "tests/",
+    "wasm/",
+    "web/",
+    "LICENSE",
+    "README.md",
+    "UPSTREAM.md"
+  ],
+  "keywords": [
+    "mcmx",
+    "compression",
+    "webassembly",
+    "wasm",
+    "mixed-context"
+  ],
+  "scripts": {
+    "build": "npm run build:wasm && npm run build:native",
+    "build:wasm": "bash scripts/build-wasm.sh",
+    "build:native": "bash scripts/build-native.sh",
+    "start": "node scripts/serve.js",
+    "demo": "node scripts/serve.js",
+    "test": "npm run test:native-unit && npm run test:parser && node tests/roundtrip.js && bash tests/cross-check.sh",
+    "test:native-unit": "bash scripts/test-native-unit.sh",
+    "test:native-unit:sanitize": "SANITIZE=1 bash scripts/test-native-unit.sh",
+    "test:parser": "bash scripts/test-parser-security.sh",
+    "test:parser:sanitize": "SANITIZE=1 bash scripts/test-parser-security.sh",
+    "test:roundtrip": "node tests/roundtrip.js",
+    "test:cross": "bash tests/cross-check.sh",
+    "test:full": "npm run test:native-unit && npm run test:parser && MCMX_TEST_FULL=1 node tests/roundtrip.js && MCMX_TEST_FULL=1 bash tests/cross-check.sh",
+    "test:browser": "python3 tests/browser_e2e.py",
+    "prepack": "npm run build && npm run test:full"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
