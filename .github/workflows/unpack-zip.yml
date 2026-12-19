@@ -1,0 +1,248 @@
+name: Unpack newly added ZIP archives
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "*.zip"
+      - "**/*.zip"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: unpack-zip-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  unpack:
+    # The commit created below has this prefix and must not trigger another run.
+    if: ${{ github.event.head_commit != null && !startsWith(github.event.head_commit.message, '[unpack-zip]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract newly added ZIP files into repository root
+        id: unpack
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import shutil
+          import stat
+          import subprocess
+          import tempfile
+          import zipfile
+
+          ROOT = pathlib.Path.cwd().resolve()
+          BEFORE = os.environ["BEFORE"]
+          AFTER = os.environ["AFTER"]
+          MAX_FILES = 20000
+          MAX_TOTAL_BYTES = 2 * 1024**3
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          def fail(message):
+              raise RuntimeError(message)
+
+          def checked_relative_path(info, archive_name):
+              # ZIP uses '/', but reject backslash tricks as well so the check is
+              # safe if this script is ever run on Windows.
+              name = info.filename.replace("\\", "/")
+              if (
+                  not name
+                  or "\0" in name
+                  or name.startswith("/")
+                  or re.match(r"^[A-Za-z]:", name)
+              ):
+                  fail(f"{archive_name}: unsafe absolute/empty path: {info.filename!r}")
+
+              parts = []
+              for part in name.split("/"):
+                  if part in ("", "."):
+                      continue
+                  if part == "..":
+                      fail(f"{archive_name}: parent traversal is forbidden: {info.filename!r}")
+                  parts.append(part)
+
+              if not parts:
+                  return None
+
+              # Do not let an uploaded archive replace Git itself or the Actions
+              # workflow that is processing it. Other .github files are allowed.
+              if parts[0] == ".git" or (
+                  len(parts) >= 2
+                  and parts[0] == ".github"
+                  and parts[1] == "workflows"
+              ):
+                  fail(f"{archive_name}: protected path is forbidden: {info.filename!r}")
+
+              return pathlib.Path(*parts)
+
+          def checked_mode(info, archive_name):
+              mode = (info.external_attr >> 16) & 0xFFFF
+              file_type = stat.S_IFMT(mode)
+              if stat.S_ISLNK(mode) or file_type not in (
+                  0,
+                  stat.S_IFREG,
+                  stat.S_IFDIR,
+                  stat.S_IFLNK,
+              ):
+                  fail(f"{archive_name}: links and special files are forbidden: {info.filename!r}")
+              if stat.S_ISLNK(mode):
+                  fail(f"{archive_name}: symlinks are forbidden: {info.filename!r}")
+              if info.flag_bits & 0x1:
+                  fail(f"{archive_name}: encrypted ZIP entries are unsupported: {info.filename!r}")
+              return mode
+
+          if BEFORE and set(BEFORE) != {"0"}:
+              raw = git(
+                  "diff", "--name-only", "--diff-filter=A", "-z", BEFORE, AFTER, "--"
+              )
+          else:
+              # A newly created branch has no usable 'before' commit. In that
+              # case every ZIP in its tree is considered newly added.
+              raw = git("ls-tree", "-r", "--name-only", "-z", AFTER, "--")
+
+          names = raw.decode("utf-8", "surrogateescape").split("\0")
+          archives = sorted({name for name in names if name.lower().endswith(".zip")})
+          if not archives:
+              print("No newly added ZIP archives.")
+              raise SystemExit(0)
+
+          directories = []
+          files = []
+          seen_files = set()
+          total_bytes = 0
+          file_count = 0
+
+          with tempfile.TemporaryDirectory(prefix="unpack-zip-") as temporary:
+              staging_root = pathlib.Path(temporary)
+
+              # Extract into an empty staging area first. A bad archive therefore
+              # cannot partially modify the checkout before validation finishes.
+              for archive_index, archive_name in enumerate(archives):
+                  archive_path = ROOT / archive_name
+                  staging = staging_root / str(archive_index)
+                  staging.mkdir()
+                  try:
+                      with zipfile.ZipFile(archive_path) as archive:
+                        members = archive.infolist()
+                        if len(members) > MAX_FILES:
+                            fail(f"{archive_name}: too many ZIP entries (limit {MAX_FILES})")
+                        total_bytes += sum(info.file_size for info in members)
+                        if total_bytes > MAX_TOTAL_BYTES:
+                            fail(f"{archive_name}: unpacked data exceeds {MAX_TOTAL_BYTES} bytes")
+
+                        for info in members:
+                            relative = checked_relative_path(info, archive_name)
+                            mode = checked_mode(info, archive_name)
+                            if relative is None:
+                                continue
+                            target = staging / relative
+                            target.resolve().relative_to(staging.resolve())
+
+                            if info.is_dir():
+                                target.mkdir(parents=True, exist_ok=True)
+                                continue
+
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            if target.exists():
+                                fail(f"{archive_name}: duplicate entry: {info.filename!r}")
+                            with archive.open(info, "r") as source, target.open("xb") as output:
+                                shutil.copyfileobj(source, output)
+                            permissions = stat.S_IMODE(mode) & 0o777
+                            if permissions:
+                                target.chmod(permissions)
+                            file_count += 1
+                  except (zipfile.BadZipFile, RuntimeError, OSError) as error:
+                      fail(f"Cannot unpack {archive_name}: {error}")
+
+              # Validate the complete merge before moving anything into the repo.
+              for archive_index in range(len(archives)):
+                  staging = staging_root / str(archive_index)
+                  for source in sorted(staging.rglob("*")):
+                      relative = source.relative_to(staging)
+                      destination = ROOT / relative
+
+                      if relative.parts[0] == ".git" or (
+                          len(relative.parts) >= 2
+                          and relative.parts[0] == ".github"
+                          and relative.parts[1] == "workflows"
+                      ):
+                          fail(f"Protected destination: {relative}")
+                      if destination.is_symlink():
+                          fail(f"Refusing to replace symlink: {relative}")
+
+                      parent = destination.parent
+                      while parent != ROOT:
+                          if parent.is_symlink():
+                              fail(f"Refusing to traverse symlink: {parent.relative_to(ROOT)}")
+                          if parent.exists() and not parent.is_dir():
+                              fail(f"Parent is not a directory: {parent.relative_to(ROOT)}")
+                          parent = parent.parent
+                      destination.parent.resolve().relative_to(ROOT)
+
+                      if source.is_dir():
+                          if destination.exists() and not destination.is_dir():
+                              fail(f"Destination is not a directory: {relative}")
+                          directories.append((source, destination))
+                      else:
+                          if destination.exists():
+                              fail(f"Refusing to overwrite existing file: {relative}")
+                          if relative in seen_files:
+                              fail(f"Same destination in multiple ZIP files: {relative}")
+                          seen_files.add(relative)
+                          files.append((source, destination))
+
+              # Reject file/directory conflicts such as 'a' and 'a/b' up front.
+              for relative in seen_files:
+                  for parent in relative.parents:
+                      if parent == pathlib.Path("."):
+                          continue
+                      if parent in seen_files:
+                          fail(f"File/directory conflict: {parent} and {relative}")
+
+              for _, destination in sorted(
+                  directories, key=lambda item: len(item[1].parts)
+              ):
+                  destination.mkdir(parents=True, exist_ok=True)
+              for source, destination in sorted(
+                  files, key=lambda item: len(item[1].parts)
+              ):
+                  destination.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.move(str(source), str(destination))
+
+          output = os.environ.get("GITHUB_OUTPUT")
+          if output:
+              with open(output, "a", encoding="utf-8") as stream:
+                  stream.write(f"changed={'true' if file_count else 'false'}\n")
+
+          print(f"Extracted {file_count} files from {len(archives)} new ZIP archive(s):")
+          for archive_name in archives:
+              print(f"- {archive_name}")
+          PY
+
+      - name: Commit extracted files
+        if: steps.unpack.outputs.changed == 'true'
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all --force -- .
+          if git diff --cached --quiet; then
+            echo "No trackable changes to commit."
+            exit 0
+          fi
+          git commit -m "[unpack-zip] Extract newly added ZIP archives"
+          git push origin "HEAD:${BRANCH}"
+          
