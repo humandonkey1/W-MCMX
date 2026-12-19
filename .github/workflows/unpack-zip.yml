@@ -121,8 +121,10 @@ jobs:
           directories = []
           files = []
           seen_files = set()
+          seen_directories = set()
           total_bytes = 0
           file_count = 0
+          replaced_count = 0
 
           with tempfile.TemporaryDirectory(prefix="unpack-zip-") as temporary:
               staging_root = pathlib.Path(temporary)
@@ -194,17 +196,25 @@ jobs:
                       if source.is_dir():
                           if destination.exists() and not destination.is_dir():
                               fail(f"Destination is not a directory: {relative}")
+                          seen_directories.add(relative)
                           directories.append((source, destination))
                       else:
+                          # Regular files may be replaced as requested, but never
+                          # directories, symlinks or special files.
                           if destination.exists():
-                              fail(f"Refusing to overwrite existing file: {relative}")
+                              if not destination.is_file():
+                                  fail(f"Destination is not a regular file: {relative}")
+                              replaced_count += 1
                           if relative in seen_files:
                               fail(f"Same destination in multiple ZIP files: {relative}")
                           seen_files.add(relative)
                           files.append((source, destination))
 
-              # Reject file/directory conflicts such as 'a' and 'a/b' up front.
-              for relative in seen_files:
+              # Reject file/directory conflicts such as 'a' and 'a/b' up front,
+              # including conflicts between different archives.
+              for relative in seen_files | seen_directories:
+                  if relative in seen_files and relative in seen_directories:
+                      fail(f"File/directory conflict at: {relative}")
                   for parent in relative.parents:
                       if parent == pathlib.Path("."):
                           continue
@@ -219,6 +229,9 @@ jobs:
                   files, key=lambda item: len(item[1].parts)
               ):
                   destination.parent.mkdir(parents=True, exist_ok=True)
+                  if destination.exists():
+                      # Validated above as a regular file, never a symlink/directory.
+                      destination.unlink()
                   shutil.move(str(source), str(destination))
 
           output = os.environ.get("GITHUB_OUTPUT")
@@ -226,7 +239,10 @@ jobs:
               with open(output, "a", encoding="utf-8") as stream:
                   stream.write(f"changed={'true' if file_count else 'false'}\n")
 
-          print(f"Extracted {file_count} files from {len(archives)} new ZIP archive(s):")
+          print(
+              f"Extracted {file_count} files from {len(archives)} new ZIP archive(s); "
+              f"replaced {replaced_count} existing regular file(s):"
+          )
           for archive_name in archives:
               print(f"- {archive_name}")
           PY
