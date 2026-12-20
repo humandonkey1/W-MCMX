@@ -1220,17 +1220,10 @@ namespace cm
         }
       }
 
-      CMProfile cur;
-      if (mm_len != 0)
-      {
-        cur = cur_match_profile_;
-        prob_ctx_add_ = kProbCtxPer;
-      }
-      else
-      {
-        cur = cur_profile_;
-        prob_ctx_add_ = 0;
-      }
+      // GetHashes only reads the profile. Avoid copying the profile object
+      // for every input byte; the selected profile remains unchanged.
+      const CMProfile &cur = mm_len != 0 ? cur_match_profile_ : cur_profile_;
+      prob_ctx_add_ = mm_len != 0 ? kProbCtxPer : 0;
       GetHashes(h, cur, ctx_ptr, nullptr);
       match_model_.setHash(h);
       dcheck(ctx_ptr - base_contexts <= kInputs + 1);

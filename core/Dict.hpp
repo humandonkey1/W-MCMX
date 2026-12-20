@@ -244,12 +244,29 @@ public:
     // CC: first char EOR whole word.
     WordCounter words_;
     FrequencyCounter<256> counter_;
+    bool words_initialized_ = false;
+
+    void ensureWordsInitialized()
+    {
+      if (!words_initialized_)
+      {
+        words_.Init(256 * MB);
+        words_initialized_ = true;
+      }
+    }
 
   public:
     void GetWords(std::vector<WordCount> &out, size_t min_occurences = kDefaultMinOccurrences)
     {
-      words_.GetWords(out, min_occurences);
-      words_.Clear();
+      // Binary input and text without complete words do not need the large
+      // word hash at all. Keep the historical lazy-drain behavior when it
+      // is actually used, and allow a later reuse to initialize it again.
+      if (words_initialized_)
+      {
+        words_.GetWords(out, min_occurences);
+        words_.Clear();
+        words_initialized_ = false;
+      }
     }
 
     ::FrequencyCounter<256> &GetFrequencyCounter()
@@ -294,6 +311,7 @@ public:
           }
           if (cc_type != kWordCCInvalid)
           {
+            ensureWordsInitialized();
             words_.AddWord(word_, word_ + word_pos_, cc_type);
           }
         }
@@ -312,9 +330,10 @@ public:
     void init()
     {
       buffer_pos_ = 0;
-      buffer_.reserve(kSuffixSize);
+      // The suffix buffer is disabled in this port. Do not reserve 100 MiB
+      // or initialize the 256 MiB word hash until a word is actually seen.
       word_pos_ = 0;
-      words_.Init(256 * MB);
+      words_initialized_ = false;
     }
     Builder()
     {

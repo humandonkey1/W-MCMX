@@ -130,6 +130,19 @@ public:
     {
       return profile_;
     }
+    // Encoder-side fallback for data which is very likely incompressible.
+    // Store and filter=None are already part of the 0.85 bitstream, so the
+    // decoder needs no new algorithm or version.
+    void useStoreFallback()
+    {
+      algorithm_ = Compressor::kTypeStore;
+      lzp_enabled_ = false;
+      filter_ = kFilterTypeNone;
+    }
+    void useNoFilterFallback()
+    {
+      filter_ = kFilterTypeNone;
+    }
     // Conservative working-set estimate used by the wasm32 API to reject
     // impossible allocations before the OS kills the host process.
     uint64_t estimatedMemoryUsage() const;

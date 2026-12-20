@@ -181,8 +181,11 @@ public:
 
   ~WordCounter()
   {
-    std::cerr << std::endl
-              << "Word counter used " << Used() << " hash size " << hash_mask_ << std::endl;
+    if (initialized_)
+    {
+      std::cerr << std::endl
+                << "Word counter used " << Used() << " hash size " << hash_mask_ << std::endl;
+    }
   }
 
   void Init(size_t memory)
@@ -200,11 +203,13 @@ public:
     while ((pos_mask_ & (pos_mask_ + 1)) != 0)
       ++pos_mask_;
     ClearHashTable();
+    initialized_ = true;
   }
 
   void Clear()
   {
     mem_map_.resize(0);
+    initialized_ = false;
   }
 
   template <class Visitor>
@@ -399,7 +404,10 @@ private:
 
   void ClearHashTable()
   {
-    std::fill(hash_table_, hash_table_ + hash_mask_ + 1, kInvalidPos);
+    // kInvalidPos is 0xffffffff, so a byte-wise memset is exactly
+    // equivalent to filling every uint32_t slot and is substantially faster.
+    static_assert(kInvalidPos == UINT32_MAX, "memset sentinel requires all bits set");
+    std::memset(hash_table_, 0xFF, (hash_mask_ + 1) * sizeof(hash_table_[0]));
   }
 
   // Return hash table index.
@@ -458,6 +466,7 @@ private:
   size_t hash_mask_;
   uint32_t pos_mask_;
   static constexpr uint32_t kInvalidPos = 0xFFFFFFFF;
+  bool initialized_ = false;
 };
 
 #endif

@@ -1,7 +1,7 @@
 {
   "name": "mcmx-wasm",
-  "version": "0.85.0",
-  "description": "Portable WebAssembly port of the MCMX 0.85 mixed-context compressor",
+  "version": "0.85.1-experimental.1",
+  "description": "Experimental WebAssembly port of the MCMX 0.85 mixed-context compressor",
   "license": "GPL-3.0-or-later",
   "main": "js/mcmx-client.js",
   "bin": {
@@ -18,7 +18,13 @@
     "web/",
     "LICENSE",
     "README.md",
-    "UPSTREAM.md"
+    "UPSTREAM.md",
+    "RELEASE-NOTES.md",
+    "START-HERE.txt",
+    "VALIDATION.md",
+    "validation/holdout-results.md",
+    "validation/holdout-results.json",
+    "validation/holdout-protocol.md"
   ],
   "keywords": [
     "mcmx",

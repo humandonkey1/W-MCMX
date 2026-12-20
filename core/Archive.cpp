@@ -1238,6 +1238,94 @@ uint64_t Archive::compress(const std::vector<FileInfo> &in_files)
   blocks_.erase(it, blocks_.end());
   for (const auto &b : blocks_)
     check(b->total_size_ > 0);
+
+  // CM is counterproductive on encrypted/already-compressed data: it spends
+  // time modelling random bytes and can emit a larger payload than Store.
+  // Sample each sufficiently large binary block and select Store only when
+  // two independent, deterministic tests both say that compression is very
+  // unlikely to pay off. This is an encoder-side choice; Store is already a
+  // format-0.85 algorithm and needs no decoder change.
+  if (options_.comp_level_ != kCompLevelStore &&
+      options_.filter_type_ == kFilterTypeAuto &&
+      options_.lzp_type_ == kLZPTypeAuto)
+  {
+    constexpr size_t kSampleSize = 64 * KB;
+    constexpr size_t kHashSlots = 4096;
+    for (auto &bptr : blocks_)
+    {
+      SolidBlock &block = *bptr;
+      const Detector::Profile profile = block.algorithm_.profile();
+      if ((profile != Detector::kProfileBinary && profile != Detector::kProfileText) ||
+          block.total_size_ < kSampleSize)
+        continue;
+
+      FileSegmentStreamFileList segstream(
+          const_cast<std::vector<FileSegmentStream::FileSegments> *>(&block.segments_),
+          0, &files_, false, false);
+      std::vector<uint8_t> sample(kSampleSize);
+      size_t got = 0;
+      while (got < sample.size())
+      {
+        const size_t n = segstream.read(sample.data() + got, sample.size() - got);
+        if (n == 0)
+          break;
+        got += n;
+      }
+      if (got != sample.size())
+        continue;
+
+      uint32_t histogram[256] = {};
+      uint32_t keys[kHashSlots] = {};
+      uint32_t positions[kHashSlots];
+      std::fill(positions, positions + kHashSlots, UINT32_MAX);
+      uint32_t key = 0;
+      uint64_t matches = 0;
+      for (size_t i = 0; i < got; ++i)
+      {
+        const uint8_t c = sample[i];
+        ++histogram[c];
+        key = (key << 8) | c;
+        if (i >= 3)
+        {
+          const uint32_t slot = (key * UINT32_C(2654435761)) >> 20;
+          if (positions[slot] != UINT32_MAX && keys[slot] == key)
+            ++matches;
+          keys[slot] = key;
+          positions[slot] = static_cast<uint32_t>(i);
+        }
+      }
+
+      uint64_t distinct = 0;
+      uint64_t square_sum = 0;
+      for (const uint32_t count : histogram)
+      {
+        distinct += count != 0;
+        square_sum += static_cast<uint64_t>(count) * count;
+      }
+      const uint64_t n = got;
+      const uint64_t pairs = n >= 4 ? n - 3 : 0;
+      // For a uniform 256-symbol source, 256*sum(count^2)/n^2 is about 1.
+      // The 1.05 ceiling rejects skewed data; the repeat ceiling is 0.01%.
+      // Integer arithmetic keeps native and WASM selection identical.
+      const bool high_entropy = distinct >= 250 &&
+                                square_sum * 256 * 100 <= n * n * 105;
+      const bool few_repeats = pairs != 0 && matches * 10000 < pairs;
+      const bool high_repetition = pairs != 0 && matches * 100 >= pairs * 85;
+      if (profile == Detector::kProfileBinary && high_entropy && few_repeats)
+      {
+        block.algorithm_.useStoreFallback();
+      }
+      else if ((profile == Detector::kProfileText && high_repetition) ||
+               (profile == Detector::kProfileBinary && pairs != 0 &&
+                matches * 100 >= pairs * 95))
+      {
+        // LZP/CM already represents long repeats efficiently. A dictionary
+        // (or an x86 transform) can then add more overhead than it saves.
+        block.algorithm_.useNoFilterFallback();
+      }
+    }
+  }
+
   // Biggest block first (decompression performance reasons).
   std::sort(blocks_.rbegin(), blocks_.rend(), [](const std::unique_ptr<SolidBlock> &a, const std::unique_ptr<SolidBlock> &b)
             { return a->total_size_ < b->total_size_; });
