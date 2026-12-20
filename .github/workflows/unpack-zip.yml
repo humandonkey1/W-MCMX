@@ -25,7 +25,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Extract newly added ZIP files into repository root
+      # WARNING: after ZIP validation this step intentionally removes everything
+      # in the checkout except .git, .github and the newly added input ZIP files.
+      # It then extracts the validated files and the next step commits the result.
+      - name: Validate, clean, and extract newly added ZIP files
         id: unpack
         env:
           BEFORE: ${{ github.event.before }}
@@ -53,39 +56,51 @@ jobs:
           def fail(message):
               raise RuntimeError(message)
 
-          def checked_relative_path(info, archive_name):
+          def require_outside_root(path, label):
+              try:
+                  path.relative_to(ROOT)
+              except ValueError:
+                  return
+              fail(f"{label} must be outside the repository: {path}")
+
+          def checked_relative_path(name, archive_name):
               # ZIP uses '/', but reject backslash tricks as well so the check is
               # safe if this script is ever run on Windows.
-              name = info.filename.replace("\\", "/")
+              name = name.replace("\\", "/")
               if (
                   not name
                   or "\0" in name
                   or name.startswith("/")
                   or re.match(r"^[A-Za-z]:", name)
               ):
-                  fail(f"{archive_name}: unsafe absolute/empty path: {info.filename!r}")
+                  fail(f"{archive_name}: unsafe absolute/empty path: {name!r}")
 
               parts = []
               for part in name.split("/"):
                   if part in ("", "."):
                       continue
                   if part == "..":
-                      fail(f"{archive_name}: parent traversal is forbidden: {info.filename!r}")
+                      fail(f"{archive_name}: parent traversal is forbidden: {name!r}")
                   parts.append(part)
 
               if not parts:
                   return None
 
-              # Do not let an uploaded archive replace Git itself or the Actions
-              # workflow that is processing it. Other .github files are allowed.
-              if parts[0] == ".git" or (
-                  len(parts) >= 2
-                  and parts[0] == ".github"
-                  and parts[1] == "workflows"
-              ):
-                  fail(f"{archive_name}: protected path is forbidden: {info.filename!r}")
+              # .git is required by Git. .github is explicitly preserved by the
+              # requested clean operation, so archives cannot overwrite it either.
+              if parts[0] in (".git", ".github"):
+                  fail(f"{archive_name}: protected path is forbidden: {name!r}")
 
               return pathlib.Path(*parts)
+
+          def checked_input_archive(name):
+              # Do not ambiguously reinterpret a literal backslash in a Git path.
+              if "\\" in name:
+                  fail(f"input archive: backslash in path is forbidden: {name!r}")
+              relative = checked_relative_path(name, "input archive")
+              if relative is None:
+                  fail(f"input archive: empty path: {name!r}")
+              return relative
 
           def checked_mode(info, archive_name):
               mode = (info.external_attr >> 16) & 0xFFFF
@@ -103,6 +118,75 @@ jobs:
                   fail(f"{archive_name}: encrypted ZIP entries are unsupported: {info.filename!r}")
               return mode
 
+          def check_preserved_conflict(relative, is_directory, archive_name):
+              # Never overwrite an input ZIP or turn one of its parent directories
+              # into a file. Other files may share its parent directory.
+              for input_relative in archive_paths.values():
+                  if relative == input_relative or input_relative in relative.parents:
+                      fail(f"{archive_name}: destination conflicts with input ZIP: {relative}")
+                  if not is_directory and relative in input_relative.parents:
+                      fail(f"{archive_name}: file would replace input ZIP parent: {relative}")
+
+          def clean_repository():
+              # These checks happen before any deletion. GitHub checkout normally
+              # has a real .git directory and a real .github directory.
+              for name in (".git", ".github"):
+                  protected = ROOT / name
+                  if protected.is_symlink() or not protected.is_dir():
+                      fail(f"Refusing to clean: /{name} is not a real directory")
+
+              preserved_files = set(archive_paths.values())
+              preserved_directories = {pathlib.Path(".github")}
+              for relative in preserved_files:
+                  for parent in relative.parents:
+                      if parent != pathlib.Path("."):
+                          preserved_directories.add(parent)
+
+              removed_files = 0
+              removed_directories = 0
+
+              def clean_directory(directory, relative_directory):
+                  nonlocal removed_files, removed_directories
+                  with os.scandir(directory) as entries:
+                      for entry in entries:
+                          relative = relative_directory / entry.name
+
+                          if relative in (pathlib.Path(".git"), pathlib.Path(".github")):
+                              continue
+
+                          if relative in preserved_files:
+                              if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                                  fail(f"Input ZIP changed before cleaning: {relative}")
+                              continue
+
+                          if relative in preserved_directories:
+                              if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                                  fail(f"Unsafe preserved directory: {relative}")
+                              clean_directory(pathlib.Path(entry.path), relative)
+                              continue
+
+                          # Never follow a symlink while deleting. rmtree is used
+                          # only for a real directory, not for a symlink to one.
+                          if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                              os.unlink(entry.path)
+                              removed_files += 1
+                          else:
+                              shutil.rmtree(entry.path)
+                              removed_directories += 1
+
+              clean_directory(ROOT, pathlib.Path("."))
+
+              for relative in preserved_files:
+                  preserved = ROOT / relative
+                  if preserved.is_symlink() or not preserved.is_file():
+                      fail(f"Input ZIP was not preserved: {relative}")
+              for name in (".git", ".github"):
+                  protected = ROOT / name
+                  if protected.is_symlink() or not protected.is_dir():
+                      fail(f"Protected directory was not preserved: {name}")
+
+              return removed_files, removed_directories
+
           if BEFORE and set(BEFORE) != {"0"}:
               raw = git(
                   "diff", "--name-only", "--diff-filter=A", "-z", BEFORE, AFTER, "--"
@@ -115,8 +199,29 @@ jobs:
           names = raw.decode("utf-8", "surrogateescape").split("\0")
           archives = sorted({name for name in names if name.lower().endswith(".zip")})
           if not archives:
-              print("No newly added ZIP archives.")
+              # In particular, never clean a checkout when there is no input ZIP.
+              print("No newly added ZIP archives; repository cleaning is skipped.")
               raise SystemExit(0)
+
+          # Validate input paths before staging or deleting anything. Only ZIPs
+          # added by this push are preserved; older ZIPs are removed by cleaning.
+          archive_paths = {}
+          for archive_name in archives:
+              relative = checked_input_archive(archive_name)
+              archive_path = ROOT / relative
+              parent = archive_path.parent
+              while parent != ROOT:
+                  if parent.is_symlink() or not parent.is_dir():
+                      fail(f"Unsafe input ZIP parent: {parent.relative_to(ROOT)}")
+                  parent = parent.parent
+              if archive_path.is_symlink() or not archive_path.is_file():
+                  fail(f"Input ZIP is not a regular file: {archive_name}")
+              archive_path.resolve().relative_to(ROOT)
+              archive_paths[archive_name] = relative
+
+          output = os.environ.get("GITHUB_OUTPUT")
+          if output:
+              require_outside_root(pathlib.Path(output).resolve(), "GITHUB_OUTPUT")
 
           directories = []
           files = []
@@ -124,15 +229,19 @@ jobs:
           seen_directories = set()
           total_bytes = 0
           file_count = 0
-          replaced_count = 0
 
-          with tempfile.TemporaryDirectory(prefix="unpack-zip-") as temporary:
-              staging_root = pathlib.Path(temporary)
+          temp_parent = os.environ.get("RUNNER_TEMP")
+          if temp_parent:
+              require_outside_root(pathlib.Path(temp_parent).resolve(), "RUNNER_TEMP")
+
+          with tempfile.TemporaryDirectory(prefix="unpack-zip-", dir=temp_parent) as temporary:
+              staging_root = pathlib.Path(temporary).resolve()
+              require_outside_root(staging_root, "staging directory")
 
               # Extract into an empty staging area first. A bad archive therefore
-              # cannot partially modify the checkout before validation finishes.
+              # cannot partially modify or clean the checkout before validation.
               for archive_index, archive_name in enumerate(archives):
-                  archive_path = ROOT / archive_name
+                  archive_path = ROOT / archive_paths[archive_name]
                   staging = staging_root / str(archive_index)
                   staging.mkdir()
                   try:
@@ -145,10 +254,11 @@ jobs:
                             fail(f"{archive_name}: unpacked data exceeds {MAX_TOTAL_BYTES} bytes")
 
                         for info in members:
-                            relative = checked_relative_path(info, archive_name)
+                            relative = checked_relative_path(info.filename, archive_name)
                             mode = checked_mode(info, archive_name)
                             if relative is None:
                                 continue
+                            check_preserved_conflict(relative, info.is_dir(), archive_name)
                             target = staging / relative
                             target.resolve().relative_to(staging.resolve())
 
@@ -159,8 +269,8 @@ jobs:
                             target.parent.mkdir(parents=True, exist_ok=True)
                             if target.exists():
                                 fail(f"{archive_name}: duplicate entry: {info.filename!r}")
-                            with archive.open(info, "r") as source, target.open("xb") as output:
-                                shutil.copyfileobj(source, output)
+                            with archive.open(info, "r") as source, target.open("xb") as output_file:
+                                shutil.copyfileobj(source, output_file)
                             permissions = stat.S_IMODE(mode) & 0o777
                             if permissions:
                                 target.chmod(permissions)
@@ -168,45 +278,27 @@ jobs:
                   except (zipfile.BadZipFile, RuntimeError, OSError) as error:
                       fail(f"Cannot unpack {archive_name}: {error}")
 
-              # Validate the complete merge before moving anything into the repo.
+              # Validate the complete merge without relying on the old checkout:
+              # all non-preserved old paths are about to be removed. Archive-
+              # internal conflicts and conflicts with preserved paths still fail.
               for archive_index in range(len(archives)):
                   staging = staging_root / str(archive_index)
                   for source in sorted(staging.rglob("*")):
                       relative = source.relative_to(staging)
+                      is_directory = source.is_dir()
+                      check_preserved_conflict(relative, is_directory, "staged archive")
                       destination = ROOT / relative
 
-                      if relative.parts[0] == ".git" or (
-                          len(relative.parts) >= 2
-                          and relative.parts[0] == ".github"
-                          and relative.parts[1] == "workflows"
-                      ):
-                          fail(f"Protected destination: {relative}")
-                      if destination.is_symlink():
-                          fail(f"Refusing to replace symlink: {relative}")
-
-                      parent = destination.parent
-                      while parent != ROOT:
-                          if parent.is_symlink():
-                              fail(f"Refusing to traverse symlink: {parent.relative_to(ROOT)}")
-                          if parent.exists() and not parent.is_dir():
-                              fail(f"Parent is not a directory: {parent.relative_to(ROOT)}")
-                          parent = parent.parent
-                      destination.parent.resolve().relative_to(ROOT)
-
                       if source.is_dir():
-                          if destination.exists() and not destination.is_dir():
-                              fail(f"Destination is not a directory: {relative}")
+                          if relative in seen_files:
+                              fail(f"File/directory conflict at: {relative}")
                           seen_directories.add(relative)
                           directories.append((source, destination))
                       else:
-                          # Regular files may be replaced as requested, but never
-                          # directories, symlinks or special files.
-                          if destination.exists():
-                              if not destination.is_file():
-                                  fail(f"Destination is not a regular file: {relative}")
-                              replaced_count += 1
                           if relative in seen_files:
                               fail(f"Same destination in multiple ZIP files: {relative}")
+                          if relative in seen_directories:
+                              fail(f"File/directory conflict at: {relative}")
                           seen_files.add(relative)
                           files.append((source, destination))
 
@@ -221,33 +313,42 @@ jobs:
                       if parent in seen_files:
                           fail(f"File/directory conflict: {parent} and {relative}")
 
+              # All validation is complete. Only now modify the checkout: remove
+              # everything except .git, .github and the newly added input ZIPs.
+              removed_files, removed_directories = clean_repository()
+              print(
+                  f"Cleaned checkout: removed {removed_files} files and "
+                  f"{removed_directories} directories; preserved .git, .github "
+                  f"and {len(archives)} new ZIP archive(s)."
+              )
+
+              # Move the already validated files into the cleaned repository.
               for _, destination in sorted(
                   directories, key=lambda item: len(item[1].parts)
               ):
+                  if destination.is_symlink():
+                      fail(f"Refusing to traverse symlink after cleaning: {destination}")
                   destination.mkdir(parents=True, exist_ok=True)
               for source, destination in sorted(
                   files, key=lambda item: len(item[1].parts)
               ):
                   destination.parent.mkdir(parents=True, exist_ok=True)
-                  if destination.exists():
-                      # Validated above as a regular file, never a symlink/directory.
-                      destination.unlink()
+                  if destination.exists() or destination.is_symlink():
+                      fail(f"Refusing to overwrite a preserved path: {destination.relative_to(ROOT)}")
                   shutil.move(str(source), str(destination))
 
-          output = os.environ.get("GITHUB_OUTPUT")
           if output:
+              # Cleaning can remove files even when an archive has no regular
+              # files, so always let the commit step inspect the resulting diff.
               with open(output, "a", encoding="utf-8") as stream:
-                  stream.write(f"changed={'true' if file_count else 'false'}\n")
+                  stream.write("changed=true\n")
 
-          print(
-              f"Extracted {file_count} files from {len(archives)} new ZIP archive(s); "
-              f"replaced {replaced_count} existing regular file(s):"
-          )
+          print(f"Extracted {file_count} files from {len(archives)} new ZIP archive(s):")
           for archive_name in archives:
               print(f"- {archive_name}")
           PY
 
-      - name: Commit extracted files
+      - name: Commit cleaned and extracted files
         if: steps.unpack.outputs.changed == 'true'
         env:
           BRANCH: ${{ github.ref_name }}
@@ -259,6 +360,5 @@ jobs:
             echo "No trackable changes to commit."
             exit 0
           fi
-          git commit -m "[unpack-zip] Extract newly added ZIP archives"
+          git commit -m "[unpack-zip] Clean repository and extract newly added ZIP archives"
           git push origin "HEAD:${BRANCH}"
-          
