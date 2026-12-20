@@ -2,12 +2,6 @@
 
 Порт [MCMX Compressor 0.85](https://github.com/MaximeCaty/MCMX-Compressor) на WebAssembly. Используется портированный C++17 mixed-context/arithmetic-coding core, а не подмена другим алгоритмом. Формат архива остаётся **MCMX 0.85** (`MCMARCHIVE`, version 0.85).
 
-## Статус релиза `0.85.1-experimental.1`
-
-Это experimental-упаковка текущего `actual-main`, а не прежнего варианта `policy45 + PGO`. В состав включён именно проверенный WASM с SHA-256 `f50dec0c459b67728ea3d91b6e5205351120efbe337ca3c855fb505ad29adf4f`. Версия `0.85.1-experimental.1` — версия пакета; формат архива по-прежнему MCMX 0.85, C ABI — 1.
-
-На sealed 48-case holdout против original baseline суммарный размер архивов actual-main больше на **7 384 874 байта (+27,33%)**; timing смешанный и шумный. Обнаруженная корректность/cross-совместимость прошла: **192/192 directed decodes**, **2 040/2 040 self-roundtrips**, archive-hash mismatches **0**. Это результаты конкретного holdout, а не гарантия для произвольных данных. Подробности — в `RELEASE-NOTES.md`, `VALIDATION.md` и `validation/holdout-results.md`.
-
 ## Поддерживаемая область
 
 - Сжатие и распаковка **одного файла** через memory API.

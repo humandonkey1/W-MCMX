@@ -18,13 +18,7 @@
     "web/",
     "LICENSE",
     "README.md",
-    "UPSTREAM.md",
-    "RELEASE-NOTES.md",
-    "START-HERE.txt",
-    "VALIDATION.md",
-    "validation/holdout-results.md",
-    "validation/holdout-results.json",
-    "validation/holdout-protocol.md"
+    "UPSTREAM.md"
   ],
   "keywords": [
     "mcmx",
