@@ -34,6 +34,7 @@ SOURCES=(
   core/Huffman.cpp
   core/LZ.cpp
   core/Memory.cpp
+  core/Merge16Oracle.cpp
   core/Util.cpp
   wasm/mcmx_wasm.cpp
 )

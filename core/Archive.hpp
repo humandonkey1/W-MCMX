@@ -130,17 +130,12 @@ public:
     {
       return profile_;
     }
-    // Encoder-side fallback for data which is very likely incompressible.
-    // Store and filter=None are already part of the 0.85 bitstream, so the
-    // decoder needs no new algorithm or version.
+    // Merge2: encoder-only Store fallback for binary high-entropy blocks.
+    // Store is already part of the MCMX 0.85 bitstream.
     void useStoreFallback()
     {
       algorithm_ = Compressor::kTypeStore;
       lzp_enabled_ = false;
-      filter_ = kFilterTypeNone;
-    }
-    void useNoFilterFallback()
-    {
       filter_ = kFilterTypeNone;
     }
     // Conservative working-set estimate used by the wasm32 API to reject

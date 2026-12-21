@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "Archive.hpp"
+#include "Merge16Oracle.hpp"
 #include "File.hpp"
 
 namespace
@@ -257,25 +258,21 @@ int mcmx_compress(const uint8_t *input, size_t input_size,
 
     TempDirectory temp;
     const std::string input_path = temp.addFile(archived_name);
-    const std::string archive_path = temp.addFile("archive.mcmx");
     writeFile(input_path, input, input_size);
 
-    File output_file;
-    const int open_error = output_file.open(archive_path, std::ios_base::out | std::ios_base::binary);
-    if (open_error != 0)
-      fail(MCMX_ERROR_RUNTIME, errnoMessage("open " + archive_path, open_error));
-
     const std::vector<FileInfo> files{FileInfo(input_path)};
+    Merge16OracleResult selected = CompressMerge16(files, options, kPortableCodecMemoryBudget);
+    for (const auto &probe : selected.probes)
     {
-      Archive archive(&output_file, options);
-      archive.setNumThreads(1); // Portable WASM build: no pthread requirement.
-      archive.compress(files);
+      std::cout << "Merge16 " << probe.name << " ok=" << probe.ok
+                << " bytes=" << probe.archive_bytes
+                << " selected=" << probe.selected;
+      if (!probe.error.empty())
+        std::cout << " error=" << probe.error;
+      std::cout << std::endl;
     }
-    output_file.close();
-
-    const std::vector<uint8_t> result = readFile(archive_path);
     g_last_filename = archived_name;
-    return copyToCaller(result, output, output_size);
+    return copyToCaller(selected.archive, output, output_size);
   }
   catch (const ApiError &error)
   {

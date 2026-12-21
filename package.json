@@ -1,7 +1,7 @@
 {
-  "name": "mcmx-wasm",
-  "version": "0.85.1-experimental.1",
-  "description": "Experimental WebAssembly port of the MCMX 0.85 mixed-context compressor",
+  "name": "mcmx-wasm-merge16-experimental",
+  "version": "0.85.0-merge16.experimental.1",
+  "description": "EXPERIMENTAL Merge16 whole-archive oracle; not production-ready and not a Merge6 replacement.",
   "license": "GPL-3.0-or-later",
   "main": "js/mcmx-client.js",
   "bin": {
@@ -18,14 +18,19 @@
     "web/",
     "LICENSE",
     "README.md",
-    "UPSTREAM.md"
+    "UPSTREAM.md",
+    "NOTICE-EXPERIMENTAL.txt",
+    "docs/README-merge6-base.md"
   ],
   "keywords": [
     "mcmx",
     "compression",
     "webassembly",
     "wasm",
-    "mixed-context"
+    "mixed-context",
+    "merge16",
+    "experimental",
+    "prerelease"
   ],
   "scripts": {
     "build": "npm run build:wasm && npm run build:native",
@@ -46,5 +51,15 @@
   },
   "engines": {
     "node": ">=18"
+  },
+  "private": true,
+  "x-merge16-prerelease": {
+    "scope": "experimental-prerelease",
+    "productionReady": false,
+    "strictProtocolStatus": "FAIL_STOP_B_UNOPENED",
+    "baseline": "merge6-coalesced-local-store",
+    "npmPublishAuthorized": false,
+    "productionReleaseAuthorized": false,
+    "warning": "Strict A failed with 28 ties; real-file compression was slower in 225/225 comparisons. Do not promote to Release."
   }
 }

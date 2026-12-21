@@ -1128,6 +1128,201 @@ private:
   std::vector<DedupeFragment> dedupe_fragments_;
 };
 
+
+// Merge5: exact Store statistics and contiguous subblock splitting.
+static const size_t kLocalStoreSampleSize = 64 * KB;
+static const size_t kLocalStoreHashSlots = 4096;
+
+static bool localStoreSampleProposes(Archive::SolidBlock &block, FileList &files)
+{
+  if (block.algorithm_.profile() != Detector::kProfileBinary ||
+      block.total_size_ < kLocalStoreSampleSize)
+    return false;
+  FileSegmentStreamFileList stream(&block.segments_, 0, &files, false, false);
+  std::vector<uint8_t> sample(kLocalStoreSampleSize);
+  size_t got = 0;
+  while (got < sample.size())
+  {
+    const size_t n = stream.read(sample.data() + got, sample.size() - got);
+    if (n == 0)
+      break;
+    got += n;
+  }
+  if (got != sample.size())
+    return false;
+  uint32_t histogram[256] = {};
+  uint32_t keys[kLocalStoreHashSlots] = {};
+  uint32_t positions[kLocalStoreHashSlots];
+  std::fill(positions, positions + kLocalStoreHashSlots, UINT32_MAX);
+  uint32_t key = 0;
+  uint64_t matches = 0;
+  for (size_t i = 0; i < got; ++i)
+  {
+    const uint8_t c = sample[i];
+    ++histogram[c];
+    key = (key << 8) | c;
+    if (i >= 3)
+    {
+      const uint32_t slot = (key * UINT32_C(2654435761)) >> 20;
+      if (positions[slot] != UINT32_MAX && keys[slot] == key)
+        ++matches;
+      keys[slot] = key;
+      positions[slot] = static_cast<uint32_t>(i);
+    }
+  }
+  uint64_t distinct = 0;
+  uint64_t square_sum = 0;
+  for (const uint32_t count : histogram)
+  {
+    distinct += count != 0;
+    square_sum += static_cast<uint64_t>(count) * count;
+  }
+  const uint64_t n = got;
+  const uint64_t pairs = n >= 4 ? n - 3 : 0;
+  const bool high_entropy = distinct >= 250 &&
+      square_sum * 256 * 100 <= n * n * 105;
+  const bool few_repeats = pairs != 0 && matches * 10000 < pairs;
+  return high_entropy && few_repeats;
+}
+
+static bool localStoreFullPasses(Archive::SolidBlock &block, FileList &files)
+{
+  FileSegmentStreamFileList stream(&block.segments_, 0, &files, false, false);
+  uint64_t histogram[256] = {};
+  uint32_t keys[kLocalStoreHashSlots] = {};
+  uint8_t seen[kLocalStoreHashSlots] = {};
+  uint32_t key = 0;
+  uint64_t matches = 0;
+  uint64_t analyzed = 0;
+  std::vector<uint8_t> buffer(kLocalStoreSampleSize);
+  for (;;)
+  {
+    const size_t count = stream.read(buffer.data(), buffer.size());
+    if (count == 0)
+      break;
+    for (size_t i = 0; i < count; ++i)
+    {
+      const uint8_t c = buffer[i];
+      ++histogram[c];
+      key = (key << 8) | c;
+      if (analyzed >= 3)
+      {
+        const uint32_t slot = (key * UINT32_C(2654435761)) >> 20;
+        if (seen[slot] && keys[slot] == key)
+          ++matches;
+        keys[slot] = key;
+        seen[slot] = 1;
+      }
+      ++analyzed;
+    }
+  }
+  check(analyzed == block.total_size_);
+  uint64_t distinct = 0;
+  uint64_t square_sum = 0;
+  for (const uint64_t count : histogram)
+  {
+    distinct += count != 0;
+    square_sum += count * count;
+  }
+  const uint64_t pairs = analyzed >= 4 ? analyzed - 3 : 0;
+  const bool high_entropy = distinct >= 250 &&
+      static_cast<unsigned __int128>(square_sum) * 256 * 100 <=
+      static_cast<unsigned __int128>(analyzed) * analyzed * 105;
+  const bool few_repeats = pairs != 0 &&
+      static_cast<unsigned __int128>(matches) * 10000 < pairs;
+  return high_entropy && few_repeats;
+}
+
+static std::vector<std::unique_ptr<Archive::SolidBlock>>
+localStoreSplit(const Archive::SolidBlock &src, uint64_t quantum)
+{
+  check(quantum > 0);
+  std::vector<std::unique_ptr<Archive::SolidBlock>> parts;
+  auto add_part = [&]()
+  {
+    parts.push_back(std::unique_ptr<Archive::SolidBlock>(new Archive::SolidBlock(src.algorithm_)));
+  };
+  add_part();
+  uint64_t part_bytes = 0;
+  for (const auto &fseg : src.segments_)
+  {
+    for (const auto &range : fseg.ranges_)
+    {
+      uint64_t offset = 0;
+      while (offset < range.length_)
+      {
+        if (part_bytes == quantum)
+        {
+          add_part();
+          part_bytes = 0;
+        }
+        const uint64_t take = std::min(range.length_ - offset, quantum - part_bytes);
+        auto &part = *parts.back();
+        if (part.segments_.empty() ||
+            part.segments_.back().stream_idx_ != fseg.stream_idx_ ||
+            part.segments_.back().base_offset_ != fseg.base_offset_)
+        {
+          FileSegmentStream::FileSegments seg;
+          seg.stream_idx_ = fseg.stream_idx_;
+          seg.base_offset_ = fseg.base_offset_;
+          seg.total_size_ = 0;
+          part.segments_.push_back(std::move(seg));
+        }
+        FileSegmentStream::SegmentRange out_range;
+        out_range.offset_ = range.offset_ + offset;
+        out_range.length_ = take;
+        part.segments_.back().ranges_.push_back(out_range);
+        part.segments_.back().total_size_ += take;
+        part.total_size_ += take;
+        part_bytes += take;
+        offset += take;
+      }
+    }
+  }
+  while (parts.size() > 1 && parts.back()->total_size_ == 0)
+    parts.pop_back();
+  uint64_t sum = 0;
+  for (const auto &part : parts)
+  {
+    check(part->total_size_ > 0);
+    check(UINT64_MAX - sum >= part->total_size_);
+    sum += part->total_size_;
+  }
+  check(sum == src.total_size_);
+  return parts;
+}
+
+
+// Merge6: append contiguous ranges while retaining one CM context per run.
+static void localStoreAppendRun(Archive::SolidBlock &dst, const Archive::SolidBlock &src)
+{
+  for (const auto &fseg : src.segments_)
+  {
+    bool append_to_last = false;
+    if (!dst.segments_.empty())
+    {
+      const auto &last = dst.segments_.back();
+      append_to_last = last.stream_idx_ == fseg.stream_idx_ &&
+          last.base_offset_ == fseg.base_offset_ &&
+          !last.ranges_.empty() && !fseg.ranges_.empty() &&
+          fseg.ranges_.front().offset_ >=
+              last.ranges_.back().offset_ + last.ranges_.back().length_;
+    }
+    if (append_to_last)
+    {
+      auto &last = dst.segments_.back();
+      last.ranges_.insert(last.ranges_.end(), fseg.ranges_.begin(), fseg.ranges_.end());
+      last.total_size_ += fseg.total_size_;
+    }
+    else
+    {
+      dst.segments_.push_back(fseg);
+    }
+    check(UINT64_MAX - dst.total_size_ >= fseg.total_size_);
+    dst.total_size_ += fseg.total_size_;
+  }
+}
+
 uint64_t Archive::compress(const std::vector<FileInfo> &in_files)
 {
   std::list<std::string> prefixes;
@@ -1238,92 +1433,62 @@ uint64_t Archive::compress(const std::vector<FileInfo> &in_files)
   blocks_.erase(it, blocks_.end());
   for (const auto &b : blocks_)
     check(b->total_size_ > 0);
-
-  // CM is counterproductive on encrypted/already-compressed data: it spends
-  // time modelling random bytes and can emit a larger payload than Store.
-  // Sample each sufficiently large binary block and select Store only when
-  // two independent, deterministic tests both say that compression is very
-  // unlikely to pay off. This is an encoder-side choice; Store is already a
-  // format-0.85 algorithm and needs no decoder change.
+  // Merge6: verify local subblocks, then coalesce equal decisions into runs.
   if (options_.comp_level_ != kCompLevelStore &&
       options_.filter_type_ == kFilterTypeAuto &&
       options_.lzp_type_ == kLZPTypeAuto)
   {
-    constexpr size_t kSampleSize = 64 * KB;
-    constexpr size_t kHashSlots = 4096;
+    Blocks expanded;
     for (auto &bptr : blocks_)
     {
       SolidBlock &block = *bptr;
-      const Detector::Profile profile = block.algorithm_.profile();
-      if ((profile != Detector::kProfileBinary && profile != Detector::kProfileText) ||
-          block.total_size_ < kSampleSize)
+      if (!localStoreSampleProposes(block, files_))
+      {
+        expanded.push_back(std::move(bptr));
         continue;
-
-      FileSegmentStreamFileList segstream(
-          const_cast<std::vector<FileSegmentStream::FileSegments> *>(&block.segments_),
-          0, &files_, false, false);
-      std::vector<uint8_t> sample(kSampleSize);
-      size_t got = 0;
-      while (got < sample.size())
-      {
-        const size_t n = segstream.read(sample.data() + got, sample.size() - got);
-        if (n == 0)
-          break;
-        got += n;
       }
-      if (got != sample.size())
-        continue;
-
-      uint32_t histogram[256] = {};
-      uint32_t keys[kHashSlots] = {};
-      uint32_t positions[kHashSlots];
-      std::fill(positions, positions + kHashSlots, UINT32_MAX);
-      uint32_t key = 0;
-      uint64_t matches = 0;
-      for (size_t i = 0; i < got; ++i)
-      {
-        const uint8_t c = sample[i];
-        ++histogram[c];
-        key = (key << 8) | c;
-        if (i >= 3)
-        {
-          const uint32_t slot = (key * UINT32_C(2654435761)) >> 20;
-          if (positions[slot] != UINT32_MAX && keys[slot] == key)
-            ++matches;
-          keys[slot] = key;
-          positions[slot] = static_cast<uint32_t>(i);
-        }
-      }
-
-      uint64_t distinct = 0;
-      uint64_t square_sum = 0;
-      for (const uint32_t count : histogram)
-      {
-        distinct += count != 0;
-        square_sum += static_cast<uint64_t>(count) * count;
-      }
-      const uint64_t n = got;
-      const uint64_t pairs = n >= 4 ? n - 3 : 0;
-      // For a uniform 256-symbol source, 256*sum(count^2)/n^2 is about 1.
-      // The 1.05 ceiling rejects skewed data; the repeat ceiling is 0.01%.
-      // Integer arithmetic keeps native and WASM selection identical.
-      const bool high_entropy = distinct >= 250 &&
-                                square_sum * 256 * 100 <= n * n * 105;
-      const bool few_repeats = pairs != 0 && matches * 10000 < pairs;
-      const bool high_repetition = pairs != 0 && matches * 100 >= pairs * 85;
-      if (profile == Detector::kProfileBinary && high_entropy && few_repeats)
+      if (localStoreFullPasses(block, files_))
       {
         block.algorithm_.useStoreFallback();
+        expanded.push_back(std::move(bptr));
+        continue;
       }
-      else if ((profile == Detector::kProfileText && high_repetition) ||
-               (profile == Detector::kProfileBinary && pairs != 0 &&
-                matches * 100 >= pairs * 95))
+      auto parts = localStoreSplit(block, kLocalStoreSampleSize);
+      std::vector<bool> store_run;
+      store_run.reserve(parts.size());
+      bool any_local_store = false;
+      for (auto &part : parts)
       {
-        // LZP/CM already represents long repeats efficiently. A dictionary
-        // (or an x86 transform) can then add more overhead than it saves.
-        block.algorithm_.useNoFilterFallback();
+        const bool use_store = part->total_size_ >= kLocalStoreSampleSize &&
+            localStoreFullPasses(*part, files_);
+        store_run.push_back(use_store);
+        if (use_store)
+        {
+          part->algorithm_.useStoreFallback();
+          any_local_store = true;
+        }
+      }
+      if (!any_local_store)
+      {
+        expanded.push_back(std::move(bptr));
+        continue;
+      }
+      size_t first = 0;
+      while (first < parts.size())
+      {
+        size_t last = first + 1;
+        while (last < parts.size() && store_run[last] == store_run[first])
+          ++last;
+        std::unique_ptr<Archive::SolidBlock> run(
+            new Archive::SolidBlock(parts[first]->algorithm_));
+        for (size_t i = first; i < last; ++i)
+          localStoreAppendRun(*run, *parts[i]);
+        check(run->total_size_ > 0);
+        expanded.push_back(std::move(run));
+        first = last;
       }
     }
+    blocks_ = std::move(expanded);
   }
 
   // Biggest block first (decompression performance reasons).

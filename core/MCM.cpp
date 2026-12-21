@@ -31,6 +31,7 @@
 #include <thread>
 
 #include "Archive.hpp"
+#include "Merge16Oracle.hpp"
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -727,25 +728,48 @@ int main(int argc, char *argv[])
     else
     {
       const clock_t start = clock();
-      if (err = fout.open(out_file, std::ios_base::out | std::ios_base::binary))
-      {
-        std::cerr << "Error opening: " << out_file << " (" << errstr(err) << ")" << std::endl;
-        return 2;
-      }
-
       if (!options.has_mem_arg)
       {
         options.options_.mem_usage_ = autoMemLevel(options.files, options.options_.mem_usage_);
       }
 
       std::cout << "Compressing to " << out_file << " mode=" << options.options_.comp_level_ << " mem=" << options.options_.mem_usage_ << std::endl;
-      Archive archive(&fout, options.options_);
-      archive.setNumThreads(options.num_threads);
-      uint64_t in_bytes = archive.compress(options.files);
+      Merge16OracleResult selected;
+      try
+      {
+        selected = CompressMerge16(options.files, options.options_);
+      }
+      catch (const std::exception &error)
+      {
+        std::cerr << "Merge16 compression failed: " << error.what() << std::endl;
+        return 1;
+      }
+
+      // Do not create or truncate the requested output until a complete winning
+      // archive exists in memory.
+      if (err = fout.open(out_file, std::ios_base::out | std::ios_base::binary))
+      {
+        std::cerr << "Error opening: " << out_file << " (" << errstr(err) << ")" << std::endl;
+        return 2;
+      }
+      if (!selected.archive.empty())
+        fout.write(selected.archive.data(), selected.archive.size());
+      for (const auto &probe : selected.probes)
+      {
+        std::cout << "Merge16 " << probe.name << " ok=" << probe.ok
+                  << " bytes=" << probe.archive_bytes
+                  << " selected=" << probe.selected;
+        if (!probe.error.empty())
+          std::cout << " error=" << probe.error;
+        std::cout << std::endl;
+      }
+      const uint64_t in_bytes = selected.input_bytes;
+      const uint64_t out_bytes = selected.archive.size();
       clock_t time = clock() - start;
-      std::cout << "Done compressing " << formatNumber(in_bytes) << " -> " << formatNumber(fout.tell())
+      const double bpc = in_bytes == 0 ? 0.0 : double(out_bytes) * 8.0 / double(in_bytes);
+      std::cout << "Done compressing " << formatNumber(in_bytes) << " -> " << formatNumber(out_bytes)
                 << " in " << std::setprecision(3) << clockToSeconds(time) << "s"
-                << " bpc=" << double(fout.tell()) * 8.0 / double(in_bytes) << std::endl;
+                << " bpc=" << bpc << " selected=A" << selected.selected_probe << std::endl;
 
       fout.close();
 

@@ -98,12 +98,21 @@ function expectCode(action, code, label) {
   expectCode(() => client.decompress(first.slice(0, first.length - 1)), 4, 'truncated payload');
 
   // A corrupt range stream must not pad EOF with 0xff and run into a WASM
-  // out-of-bounds trap. This fixture historically reproduced that trap.
-  const rangeBase = client.compress(Buffer.from('fuzz test data\n'.repeat(30)), {
-    filename: 'fuzz.txt', level: 'z', memory: 0,
-  });
-  const rangeCorrupted = rangeBase.slice();
-  rangeCorrupted[rangeCorrupted.length - 1] = 0;
+  // out-of-bounds trap. Use a fixed known Merge6 range-coded archive: Merge16's
+  // oracle may legitimately select another codec or a different final flush
+  // byte, so corrupting a newly selected archive would not test this path.
+  // The valid control proves that the fixture itself decodes exactly.
+  const rangeValid = fs.readFileSync(
+    path.join(__dirname, 'fixtures', 'range-eof-valid.mcmx'),
+  );
+  const rangeCorrupted = fs.readFileSync(
+    path.join(__dirname, 'fixtures', 'range-eof-corrupted.mcmx'),
+  );
+  assertBytes(
+    client.decompress(rangeValid, { maxOutputSize: 65536 }),
+    Buffer.from('fuzz test data\n'.repeat(30)),
+    'range EOF valid control',
+  );
   expectCode(() => client.decompress(rangeCorrupted, { maxOutputSize: 65536 }), 4, 'range decoder EOF');
 
   // Saved ASan reproducer: corrupt dictionary metadata previously caused an
