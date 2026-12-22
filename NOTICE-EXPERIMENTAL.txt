@@ -1,5 +1,0 @@
-EXPERIMENTAL MERGE16 — NOT FOR PRODUCTION — NOT A MERGE6 REPLACEMENT
-Strict A: FAIL_STOP_B_UNOPENED (212 wins, 28 ties; literal gate requires 240/240 wins).
-Real files: 225/225 smaller-archive comparisons, but 225/225 slower compression comparisons.
-Own/common decompression results are mixed. Merge6 remains the confirmed baseline.
-GitHub experimental pre-release preparation only; npm publish and production promotion are not authorized.
