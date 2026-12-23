@@ -1,49 +1,65 @@
-# WMCX (W-MCMX) — J1 release
+# WMCX (W-MCMX) — wmcx-wasm 0.86.0-j1
 
-**Naming:** the project is **WMCX** (workspace prefix `w-mcmx-*`); the name
-«MCMX-WASM» is not used. Version **v0.9.0-j1** (pre-release).
+**WebAssembly port of the WMCX J1 R2J1 compact lossless codec.**
 
-**What it is:** a stdlib-only lossless native reference candidate
-(`raw2j1.py`, Python 3) with a 35-transform × 7-codec probe grid
-(2,940 probes on a frozen 12-case corpus), plus its once-only regression
-evidence and independent-audit attestation.
+Naming: the project is **WMCX** (workspace prefix `w-mcmx-*`); the name
+«MCMX-WASM» is not used for this line. This package is the WASM build of the
+current (J1) version, released in the established mcmx-release format.
 
-**Measured status (finite same-corpus native regression evidence only):**
+## What this is
 
-- 12/12 cases: exact bytes + filename `input.bin` round-trip.
-- Minimum-2× gate: **9/11 PASS** — `tiny-text.txt` (28/39) and `random.raw`
-  fail; the 9/11 ceiling is structural. Universal min-2× is **NOT
-  established** (contract exit code 1). `empty.bin` is a reported control.
-- Results are **byte-identical to I1** on all 2,436 common probes; the six
-  new J1 stages (freqmap/freqmap+rle2/split8/split2+ddelta/delta16+split2/
-  bitplane+delta) won nothing (measured negative).
-- Best mechanisms to date: `bwt+mtf+rle2` (text/table/records), `delta16`
-  (16-bit PCM), `bitplane` (images), `split2+delta` (interleaved PCM).
-- Independent audit: `INDEPENDENT_RAW2J1_AUDIT_PASS` (26,935 checks, 2,940
-  decodes). Final integrity: `FINAL_RAW2J1_INTEGRITY_PASS` (72 checks).
+A byte-compatible C++17 port of the `raw2j1.py` reference candidate, compiled
+to WebAssembly with Emscripten. It implements the full R2J1 codec:
 
-**Contents**
+- 35 reversible transforms (identity … `bwt+mtf+rle2`, `delta16`, `bitplane`,
+  `split2+delta`, `freqmap`, `split8`, `bitplane+delta`, …);
+- 7 payload coders (`raw`, `zlib-9`, `zlib-9-filtered`, `zlib-9-rle`,
+  `bz2-9`, `xz-6`, `xz-9e`) built from vendored **zlib 1.3.1, bzip2 1.0.8,
+  liblzma 5.8.1** — the exact versions Python's stdlib links;
+- the R2J1 archive header, canonical ULEB128, strict UTF-8 filename handling,
+  and the fixed pre-registered 245-probe selection grid.
 
-- `raw2j1.py` — candidate (stdlib only: bz2/hashlib/lzma/zlib; no PAQ, no
-  external codecs, no LZ-family stages, no lossy routes).
-- `test_raw2j1.py` — synthetic pre-freeze tests (`python3 test_raw2j1.py`).
-- `scripts/` — once-only freeze/runner/audit/compare/report/integrity chain.
-- `docs/` — pre-registered plan, corrections, full result report, all-versions
-  comparison (WMCX), campaign constraints.
-- `results/` (release zip only) — summary, rows, audit, comparison,
-  integrity JSONs.
+ABI-compatible client layer: `client.compress(bytes, {filename})` and
+`client.decompress(archive)` (same `mcmx_wasm.h` entry points as mcmx-wasm
+0.85; `mcmx_format_version() = 90`).
 
-**Quick start**
+## Proven properties (finite same-corpus native regression evidence only)
 
+1. **Native C++ == Python reference**: archives byte-identical on all 12
+   frozen corpus cases; all 2,940 per-probe sizes and selections match the
+   frozen J1 evidence; cross-decode passes in both directions
+   (`tests/cross_check.py`).
+2. **WASM == Python reference**: archives byte-identical on all 12 corpus
+   cases; cross-decode passes in both directions
+   (`tests/cross_check_wasm.py`).
+3. **WASM roundtrip**: 8/8 synthetic samples (`tests/roundtrip.js`).
+
+Archive sizes on the frozen corpus are exactly the measured J1 results:
+empty 11, tiny-text 39, text-en 487, text-ru 351, source 975, table 2243,
+records 812, audio 1091, image 1415, structured 1179, random 16395, mixed 6115.
+
+Gate statement (unchanged): the min-2× gate stands at **9/11** — `tiny-text`
+(28/39) and `random.raw` fail structurally; universal min-2× is **not
+established**.
+
+## Usage
+
+```js
+const WMCX = require('wmcx-wasm/js/mcmx-client.js');
+const client = await WMCX.create(require('wmcx-wasm/dist/mcmx.js'));
+const archive = client.compress(bytes, { filename: 'input.bin' });
+const decoded = client.decompress(archive);          // Uint8Array
+const name = client.lastFilename;                    // 'input.bin'
 ```
-python3 test_raw2j1.py            # synthetic tests, ~4.5 min
-python3 -c "import raw2j1 as r; a,rep,p = r.compress_with_evidence(b'hello hello','input.bin'); print(r.decompress_bytes(a))"
-```
 
-**Claim boundary:** finite same-corpus native regression evidence only. No
-universal, independent-validation, canonical-WASM/JS, or timing claim. All
-prior evidence (RAW2, A1..I1) is frozen read-only.
+CLI: `wmcx-wasm c <input> <archive> [--name f]` / `wmcx-wasm d <archive> <out>`.
 
-**Recommendation:** publish as **Pre-Release** (see release notes): the gate
-outcome is a FAIL by contract, J1 adds zero wins over I1, and the artifact is
-a Python reference, not a production WASM/JS build.
+Build from source: `bash scripts/build-native.sh` and `bash scripts/build-wasm.sh`
+(emsdk expected at `/var/tmp/emsdk` or in `EMSDK`).
+
+## Claim boundary
+
+Finite same-corpus native regression evidence only. No universal, independent
+validation, canonical-WASM/JS, or timing claim. Levels/memory parameters are
+accepted for API compatibility and ignored (the grid is fixed). Prior evidence
+(RAW2, A1…J1, mcmx-wasm 0.85.x) remains frozen read-only.

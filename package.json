@@ -1,0 +1,49 @@
+{
+  "name": "wmcx-wasm",
+  "version": "0.86.0-j1",
+  "description": "WMCX (W-MCMX) J1 R2J1 compact lossless codec, WebAssembly port: 35-transform x 7-codec probe grid, byte-compatible with the RAW2-J1 Python reference (12/12 corpus archives byte-identical).",
+  "license": "GPL-3.0-or-later",
+  "main": "js/mcmx-client.js",
+  "bin": {
+    "wmcx-wasm": "node/cli.js"
+  },
+  "files": [
+    "core/r2j1.hpp",
+    "core/r2j1.cpp",
+    "core/r2j1cli.cpp",
+    "wasm/",
+    "dist/",
+    "js/",
+    "node/",
+    "tests/",
+    "scripts/",
+    "web/",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "wmcx",
+    "mcmx",
+    "compression",
+    "lossless",
+    "webassembly",
+    "wasm",
+    "r2j1"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node tests/roundtrip.js"
+  },
+  "wmcx": {
+    "cycle": "J1",
+    "codec": "R2J1",
+    "grid": "35 transforms x 7 codecs = 245 probes/case = 2940",
+    "byteCompatibleWith": "RAW2-J1 Python reference (raw2j1.py)",
+    "formatVersion": 90,
+    "abiVersion": 1,
+    "claims": "finite same-corpus native regression evidence only",
+    "prerelease": true
+  }
+}
